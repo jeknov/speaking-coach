@@ -32,12 +32,20 @@ async function load() {
   try {
     await flush();
     const [state, plan, events] = await Promise.all([getJSON('state/state.json'), getJSON(`plan/${today}.json`), eventsFor(today)]);
-    const carried = [];
-    const ids = (state && state.program.backlog_task_ids) || [];
-    const dates = [...new Set(ids.map((id) => id.slice(0, 10)))];
-    const plans = await Promise.all(dates.map((d) => getJSON(`plan/${d}.json`).catch(() => null)));
-    for (const p of plans) if (p) for (const t of p.tasks) if (ids.includes(t.task_id)) carried.push(t);
     const addDays = (d, n) => new Date(Date.parse(d + 'T12:00:00Z') + n * 864e5).toISOString().slice(0, 10);
+    // Days between the last rebuild and today (the rebuild runs in the evening, so its own day is included).
+    const back = [];
+    if (state && state.as_of && state.as_of < today) for (let d = state.as_of; d < today && back.length < 7; d = addDays(d, 1)) back.push(d);
+    const backEvents = (await Promise.all(back.map((d) => eventsFor(d).catch(() => [])))).flat();
+    const carried = [];
+    const ids = [...((state && state.program.backlog_task_ids) || [])];
+    const dates = [...new Set([...ids.map((id) => id.slice(0, 10)), ...back])];
+    const plans = await Promise.all(dates.map((d) => getJSON(`plan/${d}.json`).catch(() => null)));
+    // Unfinished tasks from those days carry over at once, without waiting for the next rebuild.
+    const doneBefore = new Set([...Object.keys((state && state.program.done_dates) || {}), ...backEvents.filter((e) => e.type === 'task_done').map((e) => e.task_id)]);
+    for (const p of plans) if (p && back.includes(p.date)) for (const t of p.tasks) if (!ids.includes(t.task_id) && !doneBefore.has(t.task_id)) ids.push(t.task_id);
+    for (const p of plans) if (p) for (const t of p.tasks) if (ids.includes(t.task_id)) carried.push(t);
+    carried.sort((a, b) => ids.indexOf(a.task_id) - ids.indexOf(b.task_id));
     const yesterday = addDays(today, -1);
     const aheadDays = state && state.program.in_baseline ? [1, 2, 3, 4, 5, 6] : [];
     const progSkills = state ? [...new Set([...state.skills.filter((k) => k.status === 'in_progress' || k.status === 'remedial').map((k) => k.skill_id), ...(state.focus || []).map((f) => f.skill_id)])].filter((k) => k !== 'L0') : [];
@@ -47,11 +55,7 @@ async function load() {
       Promise.all(progSkills.map((k) => getJSON(`extras/${k}.json`).catch(() => null)))]);
     const extras = {}; progSkills.forEach((k, i) => { if (pools[i]) extras[k] = pools[i]; });
     // Reference clips added since the last rebuild (including earlier that same day) show at once.
-    let refEvents = events;
-    if (state && state.as_of && state.as_of < today) {
-      const back = []; for (let d = state.as_of; d < today && back.length < 7; d = addDays(d, 1)) back.push(d);
-      refEvents = [...(await Promise.all(back.map((d) => eventsFor(d).catch(() => [])))).flat(), ...events];
-    }
+    const refEvents = [...backEvents, ...events];
     mergeLiveReferences(state, refEvents);
     data = { state, plan, carried, events, sample: false, connected: true, notes: nToday || nYest, ahead: ahead.filter(Boolean), extras };
     try { localStorage.setItem('sc_cache', JSON.stringify({ ...data, events: [], at: Date.now(), date: today })); } catch {}
