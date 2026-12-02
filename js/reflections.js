@@ -10,17 +10,26 @@ const cache = {};
 const SHORT = { podcast_host: 'Podcast host', ted_speaker: 'TED speaker', academic_elite: 'Academic', interviewee: 'Interviewee' };
 const fmtDay = (d) => (d ? new Date(d + 'T12:00:00Z').toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : '');
 
-async function load(path, sample) {
-  if (cache[path] !== undefined) return cache[path];
-  try { cache[path] = sample ? await fetch('sample/' + path).then((r) => (r.ok ? r.json() : null)) : await getJSON(path); }
-  catch { cache[path] = null; }
-  return cache[path];
+// Files that never change once written (a reflection, an evening's notes) are kept for the session.
+// Failed reads are not kept, so a moment offline doesn't hide them until the app is restarted.
+// `fresh` skips the cache for files that grow (the reflections index).
+async function load(path, sample, fresh) {
+  const key = (sample ? 'sample:' : '') + path;
+  if (!fresh && cache[key] !== undefined) return cache[key];
+  try {
+    const v = sample ? await fetch('sample/' + path).then((r) => (r.ok ? r.json() : null)) : await getJSON(path);
+    if (v != null) cache[key] = v;
+    return v;
+  } catch (e) { console.warn(e); return fresh && cache[key] !== undefined ? cache[key] : undefined; }
 }
+const retry = () => window.dispatchEvent(new HashChangeEvent('hashchange'));
 
 export async function renderReflections(el, data, openFile) {
   const sample = data.sample;
   el.replaceChildren(h('div', { class: 'empty' }, 'Loading…'));
-  const index = (await load('reflections/index.json', sample)) || [];
+  const idx = await load('reflections/index.json', sample, true);
+  const indexFailed = idx === undefined;
+  const index = idx || [];
   const refs = (data.state.references && data.state.references.length ? data.state.references : ((await load('config/references.json', sample)) || {}).personas || []);
   const out = [];
   if (openFile && openFile.startsWith('persona/')) {
@@ -34,7 +43,8 @@ export async function renderReflections(el, data, openFile) {
     out.push(r ? reflection(r, data, refs) : h('div', { class: 'empty' }, 'That reflection could not be loaded.'));
   } else {
     out.push(h('p', { class: 'small', style: 'margin:0' }, 'Every Sunday night your coach writes a reflection on the week: progress, strengths, what to work on, and how you compare with the reference speakers.'));
-    if (!index.length) out.push(h('div', { class: 'empty' }, 'Your first reflection arrives on Sunday night, together with your baseline profile.'));
+    if (indexFailed) out.push(h('div', { class: 'empty' }, 'Your reflections could not be loaded just now. ', h('button', { class: 'linkbtn', onclick: retry }, 'Try again')));
+    else if (!index.length) out.push(h('div', { class: 'empty' }, 'Your first reflection arrives on Sunday night, together with your baseline profile.'));
     const latest = index[0] ? await load('reflections/' + index[0].file, sample) : null;
     if (latest) out.push(reflection(latest, data, refs));
     if (index.length > 1) out.push(h('section', {}, h('h2', { class: 'h2' }, 'Earlier reflections'),
@@ -207,14 +217,23 @@ function personaDetail(p, data) {
 
 // Coach's notes history: every evening's notes, newest first, grouped by training week (Mon–Sun).
 async function notesHistory(data) {
-  let dates = [];
+  let dates = [], failed = false;
   try {
     if (data.sample) dates = (await fetch('sample/notes/index.json').then((x) => x.json())) || [];
     else dates = (await ghList('notes')).map((f) => f.name).filter((n) => /^\d{4}-\d{2}-\d{2}\.json$/.test(n)).map((n) => n.slice(0, 10));
-  } catch { dates = []; }
+  } catch (e) {
+    // The folder listing failed: look for each program day's notes directly instead.
+    console.warn(e);
+    const pg = data.state.program || {};
+    const days = new Set([...(data.state.daily || []).map((d) => d.date), ...Object.values(pg.done_dates || {}), ...Object.keys(pg.done_dates || {}).map((id) => id.slice(0, 10))]);
+    const tried = await Promise.all([...days].filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d <= (pg.today_date || '9999')).map((d) => load('notes/' + d + '.json', false).then((n) => (n ? d : n))));
+    dates = tried.filter((d) => typeof d === 'string');
+    failed = !dates.length && tried.some((d) => d === undefined);
+  }
   dates.sort().reverse();
   const sec = h('section', { id: 'notes-history' }, h('h2', { class: 'h2' }, "Coach's notes"),
     h('p', { class: 'note' }, 'Every evening\'s notes, kept for good. Read a week\'s notes next to its reflection to see which mistakes keep coming back.'));
+  if (failed) { sec.append(h('div', { class: 'empty' }, 'Your coach\'s notes could not be loaded just now. ', h('button', { class: 'linkbtn', onclick: retry }, 'Try again'))); return sec; }
   if (!dates.length) { sec.append(h('div', { class: 'empty' }, 'Your first notes arrive tonight after the nightly update.')); return sec; }
   const monday = (d) => { const t = new Date(d + 'T12:00:00Z'); const wd = (t.getUTCDay() + 6) % 7; return new Date(t - wd * 864e5).toISOString().slice(0, 10); };
   const weeks = {}; for (const d of dates) (weeks[monday(d)] ||= []).push(d);
@@ -229,7 +248,10 @@ async function notesHistory(data) {
     const fill = async () => {
       if (loaded) return; loaded = true; body.replaceChildren(h('div', { class: 'small' }, 'Loading…'));
       const notes = await Promise.all(weeks[wk].map((d) => load('notes/' + d + '.json', data.sample)));
-      body.replaceChildren(...notes.filter(Boolean).map((x) => coachNotes(x)));
+      const missing = notes.some((x) => x === undefined);
+      if (missing) loaded = false; // try again next time the week is opened
+      body.replaceChildren(...notes.filter(Boolean).map((x) => coachNotes(x)),
+        missing ? h('div', { class: 'small' }, 'Some evenings could not be loaded just now. ', h('button', { class: 'linkbtn', onclick: () => { fill(); } }, 'Try again')) : null);
     };
     det.addEventListener('toggle', () => { if (det.open) fill(); });
     if (i === 0) { det.open = true; fill(); }
